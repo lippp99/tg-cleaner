@@ -1,5 +1,7 @@
 # tg-cleaner
 
+[![Donate via Saweria](https://img.shields.io/badge/Donate-Saweria-FAAD14?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://saweria.co/Lipp99)
+
 Drowning in hundreds of dead airdrop groups, spammy channels, and sketchy bots on Telegram? Same. Clicking "Leave & Delete" 400 times by hand is pure pain, so **tg-cleaner** automates the whole spring-cleaning process right from your terminal.
 
 It logs into your personal Telegram account via **Telethon** (MTProto), scans every chat you have—including your **Archived** folder—and lets you nuke the clutter safely without touching the important stuff.
@@ -162,3 +164,13 @@ The core logic (config validation, dialog classification, whitelist matching, CS
 
 - **Never share `.env` or `*.session` files.** Anyone with your `.session` file can access your Telegram account without needing an OTP. Both are already blocked in `.gitignore`.
 - Once your account is sparkling clean and you're done using the tool, you can delete `telegram_cleaner.session` locally and/or terminate the session from your phone in **Telegram → Settings → Devices**.
+
+---
+
+## Support / Donate
+
+If **tg-cleaner** saved your fingers from manually leaving 400 dead airdrop groups and bots, feel free to drop a coffee or tip—no pressure at all, totally appreciated!
+
+[![Donate via Saweria](https://img.shields.io/badge/Donate-Saweria-FAAD14?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://saweria.co/Lipp99)
+
+- **Saweria:** https://saweria.co/Lipp99
