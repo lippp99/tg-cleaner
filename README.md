@@ -4,6 +4,10 @@ Drowning in hundreds of dead airdrop groups, spammy channels, and sketchy bots o
 
 It logs into your personal Telegram account via **Telethon** (MTProto), scans every chat you have—including your **Archived** folder—and lets you nuke the clutter safely without touching the important stuff.
 
+## Preview
+
+![tg-cleaner terminal UI preview](assets/ui-preview.png)
+
 ---
 
 ## What It Does (and Safety Nets)
@@ -13,7 +17,7 @@ It logs into your personal Telegram account via **Telethon** (MTProto), scans ev
 - **Optional whitelist (`whitelist.txt`):** Wanna spare a couple of groups, channels, or friends? Drop their ID, `@username`, or title keyword in `whitelist.txt` and the script skips them automatically.
 - **Bot blocker:** Optionally blocks bots before deleting their chats so they stop pinging you later.
 - **Dry-run simulation (`--dry-run`):** Preview the exact target list and counts without leaving or deleting a single chat.
-- **Confirmation gate:** When doing a real wipe, you have to explicitly type `HAPUS` before anything gets touched.
+- **Confirmation gate:** When doing a real wipe, you have to explicitly type `DELETE` (or `HAPUS`) before anything gets touched.
 - **Smart `FloodWait` handling:** Sleeps between actions (`1.5s` by default) and automatically pauses + retries if Telegram hits you with a temporary rate limit.
 - **CSV export (`--export`):** Dump your entire chat list to a UTF-8 CSV file first if you want a backup or want to grab IDs for your whitelist.
 
