@@ -1,0 +1,10 @@
+.venv/
+.env
+.env.*
+!.env.example
+*.session
+*.session-*
+__pycache__/
+*.pyc
+.pytest_cache/
+*.csv

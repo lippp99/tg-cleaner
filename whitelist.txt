@@ -1,0 +1,7 @@
+# Daftar whitelist opsional (satu aturan per baris).
+# Baris kosong atau yang diawali # akan diabaikan.
+#
+# Format yang didukung:
+# - ID dialog atau ID entity (contoh: -1001234567890 atau 123456789)
+# - Username dengan @ (contoh: @airdropfinder)
+# - Kata kunci judul chat (contoh: Keluarga atau Kantor)
