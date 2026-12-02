@@ -46,6 +46,7 @@ async def _run_with_flood_retry(
     action: Callable[[], Awaitable[None]],
     max_retries: int,
     sleep_fn: Callable[[float], Awaitable[None]],
+    on_tick: Callable[[int], None] | None = None,
 ) -> None:
     attempts = 0
     while True:
@@ -56,7 +57,13 @@ async def _run_with_flood_retry(
             if attempts >= max_retries:
                 raise
             attempts += 1
-            await sleep_fn(float(exc.seconds + FLOOD_WAIT_BUFFER_SECONDS))
+            wait_seconds = exc.seconds + FLOOD_WAIT_BUFFER_SECONDS
+            if on_tick is None or wait_seconds <= 0:
+                await sleep_fn(float(wait_seconds))
+            else:
+                for remaining in range(wait_seconds, 0, -1):
+                    on_tick(remaining)
+                    await sleep_fn(1.0)
 
 
 async def execute_cleanup(
@@ -66,6 +73,7 @@ async def execute_cleanup(
     *,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     progress_cb: Callable[[int, int, DialogInfo, str], None] | None = None,
+    on_rate_limit: Callable[[int, int, DialogInfo, int], None] | None = None,
 ) -> CleanupResult:
     """Execute cleanup across target dialogs with rate-limit retries and dry-run support."""
     result = CleanupResult()
@@ -79,6 +87,11 @@ async def execute_cleanup(
         return result
 
     for idx, dlg in enumerate(targets, start=1):
+        tick_cb = (
+            (lambda rem, i=idx, tot=total, d=dlg: on_rate_limit(i, tot, d, rem))
+            if on_rate_limit is not None
+            else None
+        )
         try:
             if dlg.category is DialogCategory.BOT and options.block_bots:
                 try:
@@ -86,6 +99,7 @@ async def execute_cleanup(
                         lambda d=dlg: adapter.block_user(d),
                         options.max_flood_retries,
                         sleep_fn,
+                        on_tick=tick_cb,
                     )
                 except DialogActionError:
                     # Failing to block a bot should not prevent deleting the chat.
@@ -96,11 +110,12 @@ async def execute_cleanup(
                 lambda d=dlg, rv=revoke: adapter.delete_dialog(d, revoke=rv),
                 options.max_flood_retries,
                 sleep_fn,
+                on_tick=tick_cb,
             )
             result.succeeded.append(dlg)
             if progress_cb:
                 progress_cb(idx, total, dlg, "ok")
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, asyncio.CancelledError):
             result.interrupted = True
             break
         except (RateLimitError, DialogActionError) as exc:
@@ -111,7 +126,7 @@ async def execute_cleanup(
         if idx < total and options.delay_seconds > 0:
             try:
                 await sleep_fn(options.delay_seconds)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 result.interrupted = True
                 break
 

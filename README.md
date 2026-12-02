@@ -117,20 +117,18 @@ Once you're happy with the summary / CSV, run it without `--dry-run`:
 ```
 *(Or `./.venv/bin/python main.py` on macOS/Linux.)*
 
-> **Heads-up:** The interactive prompts inside the CLI are currently in Indonesian. Here's a quick cheat sheet so you don't have to guess:
-> - **Pilih mode pembersihan** *(Choose cleanup mode)*:
->   - `[1]` **Sapu Semua** — wipe everything (Groups, Channels, Bots, Deleted Accounts, and Private DMs)
->   - `[2]` **Sapu Bekas Airdrop** — wipe Groups, Channels, Bots, and Deleted Accounts (keeps Private DMs safe)
->   - `[3]` **Pilih Kategori Manual** — pick specific categories by number (e.g. `1,2,3`)
->   - `[0]` **Batal / Keluar** — cancel and exit
-> - **Blokir bot sekaligus...? `[Y/n]`** — block bots before deleting them? (`y` = yes)
-> - **Hapus chat DM pribadi untuk kedua belah pihak juga (revoke)? `[y/N]`** — delete Private DMs for both sides (`y`) or only for yourself (`n`)
-> - **Pilih mode eksekusi** *(Choose execution mode)*:
->   - `[1]` **Simulasi (Dry Run)** — safe preview
->   - `[2]` **Eksekusi Hapus Permanen** — real deletion
-> - **Ketik `HAPUS` untuk konfirmasi...** — type `HAPUS` (all caps) to start, or anything else to cancel.
+You'll get an interactive arrow-key CLI (inspired by modern terminal CLIs):
+- **Pick a preset** with `↑`/`↓` + `Enter`:
+  - **Wipe Everything** — Groups, Channels, Bots, Deleted Accounts, and Private DMs
+  - **Airdrop Clutter Only** — Groups, Channels, Bots, and Deleted Accounts (keeps Private DMs safe)
+  - **Custom Pick** — toggle individual categories with `Space`
+  - **Export Dialogs to CSV Only** — dump your chat list and exit
+- **Choose options** (block bots too, revoke Private DMs for both sides).
+- **Preview or execute**: pick **Dry-Run Simulation** or **Execute Permanent Cleanup** (type `DELETE` or `HAPUS` to confirm).
 
-If you have hundreds of chats, grab a coffee—it waits ~1.5s between each item to stay friendly with Telegram's rate limits, and if it pauses for a bit mid-run, it's just waiting out a `FloodWait` automatically. You can hit `Ctrl+C` anytime to stop cleanly.
+During execution, a live dashboard shows the progress bar, ETA, rolling log feed, and a live second-by-second countdown whenever Telegram triggers a `FloodWait`. You can hit `Ctrl+C` anytime to stop cleanly and still see the final summary.
+
+> **Windows PowerShell tip:** Avoid clicking inside the PowerShell window while it's running — Windows QuickEdit mode pauses terminal output until you press `Enter`.
 
 ---
 

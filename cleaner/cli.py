@@ -1,13 +1,19 @@
-"""Interactive CLI for Telegram Account Cleaner."""
+"""Interactive CLI entrypoint and flow orchestration."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
-from cleaner.classifier import load_whitelist, select_targets, summarize_dialogs
+from questionary import Choice
+from rich.console import Console
+from rich.live import Live
+
+from cleaner.classifier import load_whitelist, select_targets
 from cleaner.config import ConfigError, load_config
 from cleaner.executor import execute_cleanup
 from cleaner.exporter import export_dialogs_csv
@@ -19,129 +25,114 @@ from cleaner.models import (
     WhitelistRules,
 )
 from cleaner.telegram_adapter import TelethonAdapter
+from cleaner.ui import (
+    CATEGORY_DISPLAY_NAMES,
+    CleanupDashboard,
+    Prompter,
+    QuestionaryPrompter,
+    render_header,
+    render_result_panel,
+    render_summary_table,
+)
 
-CATEGORY_LABELS: dict[DialogCategory, str] = {
-    DialogCategory.GROUP: "Grup / Supergroup",
-    DialogCategory.CHANNEL: "Channel",
-    DialogCategory.BOT: "Bot",
-    DialogCategory.DELETED_ACCOUNT: "Akun Terhapus",
-    DialogCategory.PRIVATE_USER: "DM Pribadi",
-}
+
+@dataclass(frozen=True)
+class InteractiveDecision:
+    """Result of the interactive menu flow."""
+
+    action: Literal["cleanup", "export", "cancel"]
+    options: CleanupOptions | None = None
+    export_path: str | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI flags for Telegram Account Cleaner."""
+    """Parse CLI flags for tg-cleaner."""
     parser = argparse.ArgumentParser(
-        prog="telegram-cleaner",
-        description="Bersihkan grup, channel, bot, dan chat Telegram secara otomatis dan aman.",
+        prog="tg-cleaner",
+        description="Clean up Telegram groups, channels, spam bots, and chats automatically.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Mode simulasi: hanya tampilkan daftar target tanpa keluar atau menghapus chat.",
+        help="Simulation mode: preview targets without leaving or deleting anything.",
     )
     parser.add_argument(
         "--export",
         metavar="FILE",
         default=None,
-        help="Simpan daftar seluruh dialog ke file CSV (contoh: --export dialogs.csv).",
+        help="Export all scanned dialogs to a UTF-8 CSV file (e.g. --export dialogs.csv).",
     )
     parser.add_argument(
         "--delay",
         type=float,
         default=None,
-        help="Jeda antar aksi dalam detik untuk menghindari FloodWait (default dari .env atau 1.5).",
+        help="Delay between actions in seconds to avoid FloodWait (defaults to .env or 1.5).",
     )
     parser.add_argument(
         "--whitelist",
         default="whitelist.txt",
-        help="Path ke file whitelist opsional (default: whitelist.txt).",
+        help="Path to optional whitelist file (default: whitelist.txt).",
     )
     parser.add_argument(
         "--env",
         default=".env",
-        help="Path ke file .env (default: .env).",
+        help="Path to .env file (default: .env).",
     )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
 def format_summary(dialogs: Sequence[DialogInfo], whitelist: WhitelistRules) -> str:
-    """Format a human-readable Indonesian summary of scanned dialogs."""
-    summary = summarize_dialogs(dialogs, whitelist)
-    counts = summary["counts"]
-    lines = [
-        "=== RINGKASAN DIALOG AKUN TELEGRAM ===",
-        f"Total dialog ditemukan   : {summary['total']}",
-        f"  - Grup / Supergroup    : {counts[DialogCategory.GROUP]}",
-        f"  - Channel              : {counts[DialogCategory.CHANNEL]}",
-        f"  - Bot                  : {counts[DialogCategory.BOT]}",
-        f"  - Akun Terhapus        : {counts[DialogCategory.DELETED_ACCOUNT]}",
-        f"  - DM Pribadi           : {counts[DialogCategory.PRIVATE_USER]}",
-        f"Termasuk di Archived     : {summary['archived_count']}",
-        f"Dilindungi otomatis      : {summary['protected_count']} (Saved Messages & Telegram 777000)",
-        f"Masuk whitelist          : {summary['whitelisted_count']}",
-    ]
-    return "\n".join(lines)
+    """Render the summary table to plain text."""
+    console = Console(record=True, width=90, force_terminal=False)
+    console.print(render_summary_table(dialogs, whitelist))
+    return console.export_text()
 
 
-def _ask_yes_no(
-    prompt: str,
-    *,
-    default: bool,
-    input_fn: Callable[[str], str],
-) -> bool:
-    raw = input_fn(prompt).strip().lower()
-    if not raw:
-        return default
-    return raw in {"y", "ya", "yes", "1"}
-
-
-def _pick_manual_categories(
-    input_fn: Callable[[str], str],
-    output_fn: Callable[[str], None],
-) -> frozenset[DialogCategory] | None:
-    output_fn("\nPilih kategori (pisahkan dengan koma, contoh: 1,2,3):")
-    for idx, cat in enumerate(DELETABLE_CATEGORIES, start=1):
-        output_fn(f"  [{idx}] {CATEGORY_LABELS[cat]}")
-    raw = input_fn("Nomor pilihan: ").strip()
-    if not raw:
-        return None
-
-    chosen: set[DialogCategory] = set()
-    for token in raw.split(","):
-        part = token.strip()
-        if not part.isdigit():
-            continue
-        index = int(part) - 1
-        if 0 <= index < len(DELETABLE_CATEGORIES):
-            chosen.add(DELETABLE_CATEGORIES[index])
-
-    return frozenset(chosen) if chosen else None
-
-
-def build_cleanup_plan_interactive(
+async def build_cleanup_plan_interactive(
     dialogs: Sequence[DialogInfo],
     *,
     whitelist: WhitelistRules,
     default_delay: float,
     force_dry_run: bool = False,
-    input_fn: Callable[[str], str] = input,
-    output_fn: Callable[[str], None] = print,
-) -> CleanupOptions | None:
-    """Prompt the user to choose cleanup scope, options, and final confirmation."""
-    output_fn("\nPilih mode pembersihan:")
-    output_fn("  [1] Sapu Semua (Grup, Channel, Bot, Akun Terhapus, DM Pribadi)")
-    output_fn("  [2] Sapu Bekas Airdrop (Grup, Channel, Bot, Akun Terhapus — DM Pribadi aman)")
-    output_fn("  [3] Pilih Kategori Manual")
-    output_fn("  [0] Batal / Keluar")
+    prompter: Prompter | None = None,
+    console: Console | None = None,
+) -> InteractiveDecision:
+    """Run the arrow-key interactive menu to configure cleanup or CSV export."""
+    active_prompter = prompter or QuestionaryPrompter()
+    active_console = console or Console()
 
-    choice = input_fn("Pilihan [0-3]: ").strip()
-    if choice == "0" or not choice:
-        output_fn("Aksi dibatalkan.")
-        return None
-    if choice == "1":
+    action_choice = await active_prompter.select(
+        "What do you want to do?",
+        choices=[
+            Choice(
+                "Wipe Everything (Groups, Channels, Bots, Deleted Accounts, Private DMs)",
+                value="all",
+            ),
+            Choice(
+                "Airdrop Clutter Only (Groups, Channels, Bots, Deleted Accounts — keep DMs safe)",
+                value="airdrop",
+            ),
+            Choice(
+                "Custom Pick (Choose categories with checkboxes)",
+                value="custom",
+            ),
+            Choice("Export Dialogs to CSV Only", value="export"),
+            Choice("Exit", value="exit"),
+        ],
+    )
+
+    if action_choice in (None, "exit"):
+        return InteractiveDecision(action="cancel")
+
+    if action_choice == "export":
+        filename = await active_prompter.text("CSV filename:", default="dialogs.csv")
+        if filename is None or not filename.strip():
+            return InteractiveDecision(action="cancel")
+        return InteractiveDecision(action="export", export_path=filename.strip())
+
+    if action_choice == "all":
         selected_categories = frozenset(DELETABLE_CATEGORIES)
-    elif choice == "2":
+    elif action_choice == "airdrop":
         selected_categories = frozenset(
             {
                 DialogCategory.GROUP,
@@ -150,131 +141,171 @@ def build_cleanup_plan_interactive(
                 DialogCategory.DELETED_ACCOUNT,
             }
         )
-    elif choice == "3":
-        picked = _pick_manual_categories(input_fn, output_fn)
+    elif action_choice == "custom":
+        picked = await active_prompter.checkbox(
+            "Select categories to clean:",
+            choices=[
+                Choice(CATEGORY_DISPLAY_NAMES[cat], value=cat)
+                for cat in DELETABLE_CATEGORIES
+            ],
+        )
         if not picked:
-            output_fn("Tidak ada kategori valid yang dipilih. Aksi dibatalkan.")
-            return None
-        selected_categories = picked
+            active_console.print("[yellow]No categories selected. Cancelled.[/yellow]")
+            return InteractiveDecision(action="cancel")
+        selected_categories = frozenset(picked)
     else:
-        output_fn("Pilihan tidak valid. Aksi dibatalkan.")
-        return None
+        return InteractiveDecision(action="cancel")
 
     targets = select_targets(dialogs, selected_categories, whitelist)
     if not targets:
-        output_fn("\nTidak ada target yang perlu dibersihkan sesuai filter.")
-        return None
+        active_console.print("[yellow]No matching targets left after whitelist & safety filters.[/yellow]")
+        return InteractiveDecision(action="cancel")
 
     block_bots = True
     if DialogCategory.BOT in selected_categories:
-        block_bots = _ask_yes_no(
-            "Blokir bot sekaligus biar nggak spam lagi? [Y/n]: ",
+        ans = await active_prompter.confirm(
+            "Block bots too so they stop messaging you?",
             default=True,
-            input_fn=input_fn,
         )
+        if ans is None:
+            return InteractiveDecision(action="cancel")
+        block_bots = ans
 
     revoke_private = False
     if DialogCategory.PRIVATE_USER in selected_categories:
-        revoke_private = _ask_yes_no(
-            "Hapus chat DM pribadi untuk kedua belah pihak juga (revoke)? [y/N]: ",
+        ans = await active_prompter.confirm(
+            "Delete Private DMs for both sides (revoke)?",
             default=False,
-            input_fn=input_fn,
         )
+        if ans is None:
+            return InteractiveDecision(action="cancel")
+        revoke_private = ans
 
-    output_fn(f"\nJumlah target yang akan diproses: {len(targets)} dialog.")
+    active_console.print(f"\n[bold #22d3ee]Target count:[/bold #22d3ee] {len(targets)} dialogs\n")
 
     if force_dry_run:
-        return CleanupOptions(
+        return InteractiveDecision(
+            action="cleanup",
+            options=CleanupOptions(
+                categories=selected_categories,
+                block_bots=block_bots,
+                revoke_private=revoke_private,
+                delay_seconds=default_delay,
+                dry_run=True,
+            ),
+        )
+
+    mode_choice = await active_prompter.select(
+        "Execution mode:",
+        choices=[
+            Choice("Dry-Run Simulation (safe preview, deletes nothing)", value="dry_run"),
+            Choice("Execute Permanent Cleanup", value="execute"),
+        ],
+    )
+    if mode_choice is None:
+        return InteractiveDecision(action="cancel")
+
+    if mode_choice == "dry_run":
+        dry_run = True
+    elif mode_choice == "execute":
+        confirm = await active_prompter.text(
+            "Type DELETE (or HAPUS) to confirm permanent deletion:"
+        )
+        if confirm is None or confirm.strip() not in {"DELETE", "HAPUS"}:
+            active_console.print(
+                "[yellow]Confirmation did not match. Cancelled — nothing was deleted.[/yellow]"
+            )
+            return InteractiveDecision(action="cancel")
+        dry_run = False
+    else:
+        return InteractiveDecision(action="cancel")
+
+    return InteractiveDecision(
+        action="cleanup",
+        options=CleanupOptions(
             categories=selected_categories,
             block_bots=block_bots,
             revoke_private=revoke_private,
             delay_seconds=default_delay,
-            dry_run=True,
-        )
-
-    output_fn("\nPilih mode eksekusi:")
-    output_fn("  [1] Simulasi (Dry Run - aman, tidak ada yang dihapus)")
-    output_fn("  [2] Eksekusi Hapus Permanen")
-    mode_choice = input_fn("Mode [1/2]: ").strip()
-
-    if mode_choice == "1":
-        dry_run = True
-    elif mode_choice == "2":
-        confirm = input_fn("Ketik HAPUS untuk konfirmasi penghapusan permanen: ").strip()
-        if confirm != "HAPUS":
-            output_fn("Konfirmasi tidak sesuai. Aksi dibatalkan. Tidak ada chat yang dihapus.")
-            return None
-        dry_run = False
-    else:
-        output_fn("Mode tidak valid. Aksi dibatalkan.")
-        return None
-
-    return CleanupOptions(
-        categories=selected_categories,
-        block_bots=block_bots,
-        revoke_private=revoke_private,
-        delay_seconds=default_delay,
-        dry_run=dry_run,
+            dry_run=dry_run,
+        ),
     )
 
 
 async def run_app(args: argparse.Namespace) -> int:
-    """Connect to Telegram, scan dialogs, and run interactive cleanup."""
+    """Connect to Telegram, render UI summary, and run cleanup."""
     config = load_config(env_path=args.env)
     delay = config.delay_seconds if args.delay is None else args.delay
     if delay < 0:
         raise ConfigError("Nilai --delay tidak boleh negatif.")
 
     whitelist = load_whitelist(args.whitelist)
+    whitelist_count = len(whitelist.ids) + len(whitelist.usernames) + len(whitelist.keywords)
+    console = Console()
 
-    print("Menghubungkan ke Telegram...")
+    console.print("[dim]Connecting to Telegram...[/dim]")
     async with TelethonAdapter(config) as adapter:
-        print("Memindai seluruh dialog (termasuk folder Archived)...")
-        dialogs = await adapter.fetch_dialogs()
+        with console.status("[bold #22d3ee]Scanning dialogs (including Archived)...", spinner="dots"):
+            dialogs = await adapter.fetch_dialogs()
+
+        console.print()
+        console.print(
+            render_header(
+                adapter.account_info,
+                delay_seconds=delay,
+                whitelist_count=whitelist_count,
+                dry_run=bool(args.dry_run),
+            )
+        )
+        console.print(render_summary_table(dialogs, whitelist))
+        console.print()
 
         if args.export:
             exported = export_dialogs_csv(dialogs, args.export, whitelist=whitelist)
-            print(f"Daftar dialog berhasil diexport ke: {exported}")
+            console.print(f"[green]✓ Exported dialogs to:[/green] {exported}\n")
 
-        print()
-        print(format_summary(dialogs, whitelist))
-
-        options = build_cleanup_plan_interactive(
+        decision = await build_cleanup_plan_interactive(
             dialogs,
             whitelist=whitelist,
             default_delay=delay,
             force_dry_run=bool(args.dry_run),
+            console=console,
         )
-        if options is None:
+
+        if decision.action == "cancel":
+            console.print("[dim]Cancelled.[/dim]")
             return 0
 
+        if decision.action == "export" and decision.export_path:
+            exported = export_dialogs_csv(dialogs, decision.export_path, whitelist=whitelist)
+            console.print(f"[green]✓ Exported dialogs to:[/green] {exported}")
+            return 0
+
+        assert decision.options is not None
+        options = decision.options
         targets = select_targets(dialogs, options.categories, whitelist)
-        print(
-            f"\nMemulai {'simulasi (dry-run)' if options.dry_run else 'pembersihan'} "
-            f"terhadap {len(targets)} dialog..."
-        )
+        dashboard = CleanupDashboard(total=len(targets), dry_run=options.dry_run)
 
-        def _on_progress(idx: int, total: int, dlg: DialogInfo, status: str) -> None:
-            tag = "[Archived] " if dlg.archived else ""
-            print(f"[{idx}/{total}] ({dlg.category.value}) {tag}{dlg.title} -> {status}")
+        console.print()
+        with Live(dashboard.render(), console=console, refresh_per_second=8) as live:
+            def _on_progress(idx: int, total: int, dlg: DialogInfo, status: str) -> None:
+                dashboard.record_progress(idx, total, dlg, status)
+                live.update(dashboard.render(), refresh=True)
 
-        result = await execute_cleanup(adapter, targets, options, progress_cb=_on_progress)
+            def _on_rate_limit(idx: int, total: int, dlg: DialogInfo, remaining: int) -> None:
+                dashboard.record_rate_limit(idx, total, dlg, remaining)
+                live.update(dashboard.render(), refresh=True)
 
-    print("\n=== HASIL AKHIR ===")
-    if options.dry_run:
-        print(f"Simulasi selesai: {len(result.skipped_dry_run)} dialog siap diproses (tidak ada yang dihapus).")
-    else:
-        print(f"Berhasil dibersihkan : {len(result.succeeded)}")
-        print(f"Gagal                : {len(result.failed)}")
-        if result.interrupted:
-            print("Proses dihentikan oleh pengguna (Ctrl+C).")
-        if result.failed:
-            print("\nDaftar yang gagal:")
-            for item in result.failed[:20]:
-                print(f"  - {item.dialog.title} ({item.dialog.dialog_id}): {item.reason}")
-            if len(result.failed) > 20:
-                print(f"  ... dan {len(result.failed) - 20} lainnya.")
+            result = await execute_cleanup(
+                adapter,
+                targets,
+                options,
+                progress_cb=_on_progress,
+                on_rate_limit=_on_rate_limit,
+            )
 
+    console.print()
+    console.print(render_result_panel(result, dry_run=options.dry_run))
     return 1 if result.failed and not result.succeeded else 0
 
 
@@ -292,8 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return asyncio.run(run_app(args))
     except ConfigError as exc:
-        print(f"Error konfigurasi: {exc}", file=sys.stderr)
+        Console(stderr=True).print(f"[bold red]Config error:[/bold red] {exc}")
         return 2
     except KeyboardInterrupt:
-        print("\nDihentikan oleh pengguna.", file=sys.stderr)
+        Console(stderr=True).print("\n[yellow]Stopped by user.[/yellow]")
         return 130

@@ -36,6 +36,16 @@ DELETABLE_CATEGORIES: tuple[DialogCategory, ...] = (
 
 
 @dataclass(frozen=True)
+class AccountInfo:
+    """Summary of the authenticated Telegram account."""
+
+    user_id: int
+    display_name: str
+    username: str | None = None
+    phone: str | None = None
+
+
+@dataclass(frozen=True)
 class DialogInfo:
     """Normalized representation of a Telegram dialog."""
 

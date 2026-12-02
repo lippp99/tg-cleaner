@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 
 import pytest
@@ -258,3 +259,84 @@ async def test_keyboard_interrupt_stops_cleanly_and_preserves_succeeded() -> Non
     assert result.succeeded == [g1]
     assert result.failed == []
     assert adapter.deleted_calls == [(-1001, False), (-1002, False)]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_countdown_ticks_second_by_second() -> None:
+    adapter = FakeAdapter(delete_side_effects={-1001: [RateLimitError(3), None]})
+    sleeps: list[float] = []
+    ticks: list[tuple[int, int, int, int]] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    g1 = _make_dialog(-1001, DialogCategory.GROUP, "Grup Flood")
+    options = CleanupOptions(
+        categories=frozenset({DialogCategory.GROUP}),
+        delay_seconds=0,
+        max_flood_retries=2,
+    )
+
+    result = await execute_cleanup(
+        adapter,
+        [g1],
+        options,
+        sleep_fn=fake_sleep,
+        on_rate_limit=lambda idx, total, dlg, rem: ticks.append((idx, total, dlg.dialog_id, rem)),
+    )
+
+    assert result.succeeded == [g1]
+    # 3 + 2 buffer = 5 seconds, ticking down 5 -> 4 -> 3 -> 2 -> 1
+    assert ticks == [
+        (1, 1, -1001, 5),
+        (1, 1, -1001, 4),
+        (1, 1, -1001, 3),
+        (1, 1, -1001, 2),
+        (1, 1, -1001, 1),
+    ]
+    assert sleeps == [1.0, 1.0, 1.0, 1.0, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_stops_cleanly_and_preserves_succeeded() -> None:
+    adapter = FakeAdapter(delete_side_effects={-1002: [asyncio.CancelledError()]})
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    g1 = _make_dialog(-1001, DialogCategory.GROUP, "Grup 1")
+    g2 = _make_dialog(-1002, DialogCategory.GROUP, "Grup 2")
+
+    result = await execute_cleanup(
+        adapter,
+        [g1, g2],
+        CleanupOptions(categories=frozenset({DialogCategory.GROUP}), delay_seconds=0),
+        sleep_fn=fake_sleep,
+    )
+
+    assert result.interrupted is True
+    assert result.succeeded == [g1]
+    assert result.failed == []
+    assert adapter.deleted_calls == [(-1001, False), (-1002, False)]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_during_sleep_stops_cleanly() -> None:
+    adapter = FakeAdapter()
+
+    async def cancel_sleep(_: float) -> None:
+        raise asyncio.CancelledError()
+
+    g1 = _make_dialog(-1001, DialogCategory.GROUP, "Grup 1")
+    g2 = _make_dialog(-1002, DialogCategory.GROUP, "Grup 2")
+
+    result = await execute_cleanup(
+        adapter,
+        [g1, g2],
+        CleanupOptions(categories=frozenset({DialogCategory.GROUP}), delay_seconds=1.5),
+        sleep_fn=cancel_sleep,
+    )
+
+    assert result.interrupted is True
+    assert result.succeeded == [g1]
+    assert adapter.deleted_calls == [(-1001, False)]
