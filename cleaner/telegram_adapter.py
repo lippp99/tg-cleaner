@@ -11,15 +11,32 @@ from telethon.errors import FloodWaitError, RPCError
 from cleaner.classifier import classify_dialog
 from cleaner.config import AppConfig
 from cleaner.executor import DialogActionError, RateLimitError
-from cleaner.models import AccountInfo, DialogInfo
+from cleaner.models import AccountInfo, DialogCategory, DialogInfo
+
+HISTORY_DIALOG_CATEGORIES: frozenset[DialogCategory] = frozenset(
+    {
+        DialogCategory.BOT,
+        DialogCategory.PRIVATE_USER,
+        DialogCategory.DELETED_ACCOUNT,
+    }
+)
 
 
 class TelethonAdapter:
     """Async context-managed adapter around Telethon's TelegramClient."""
 
-    def __init__(self, config: AppConfig, *, rpc_timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        rpc_timeout: float = 30.0,
+        max_history_chunks: int = 50,
+        chunk_delay: float = 0.25,
+    ) -> None:
         self._config = config
         self._rpc_timeout = rpc_timeout
+        self._max_history_chunks = max(1, max_history_chunks)
+        self._chunk_delay = max(0.0, chunk_delay)
         self._client: TelegramClient | None = None
         self._self_id: int | None = None
         self._account_info: AccountInfo | None = None
@@ -102,14 +119,36 @@ class TelethonAdapter:
             raise DialogActionError(str(exc)) from exc
 
     async def delete_dialog(self, dialog: DialogInfo, *, revoke: bool = False) -> None:
-        """Leave group/channel or delete private/bot chat dialog."""
+        """Leave group/channel or purge full private/bot chat history until offset == 0."""
         client = self._require_client()
         target = dialog.entity if dialog.entity is not None else dialog.dialog_id
         try:
-            await asyncio.wait_for(
-                client.delete_dialog(target, revoke=revoke),
-                timeout=self._rpc_timeout,
-            )
+            if dialog.category in HISTORY_DIALOG_CATEGORIES:
+                peer = await asyncio.wait_for(
+                    client.get_input_entity(target),
+                    timeout=self._rpc_timeout,
+                )
+                for _ in range(self._max_history_chunks):
+                    res = await asyncio.wait_for(
+                        client(
+                            functions.messages.DeleteHistoryRequest(
+                                peer=peer,
+                                max_id=0,
+                                just_clear=False,
+                                revoke=revoke,
+                            )
+                        ),
+                        timeout=self._rpc_timeout,
+                    )
+                    if not getattr(res, "offset", 0):
+                        break
+                    if self._chunk_delay > 0:
+                        await asyncio.sleep(self._chunk_delay)
+            else:
+                await asyncio.wait_for(
+                    client.delete_dialog(target, revoke=revoke),
+                    timeout=self._rpc_timeout,
+                )
         except TimeoutError as exc:
             raise DialogActionError(f"Request timed out ({self._rpc_timeout:.0f}s)") from exc
         except FloodWaitError as exc:

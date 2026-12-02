@@ -1,4 +1,4 @@
-"""Tests for TelethonAdapter timeout, flood threshold, and AccountInfo handling."""
+"""Tests for TelethonAdapter timeout, flood threshold, chunked history deletion, and AccountInfo."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from telethon import functions
 from telethon.errors import FloodWaitError
 
 from cleaner.config import AppConfig
@@ -22,6 +23,9 @@ class _FakeTelethonClient:
         self.disconnected = False
         self.call_behavior = None
         self.delete_behavior = None
+        self.input_entity_calls: list[object] = []
+        self.requests: list[object] = []
+        self.delete_calls: list[tuple[object, bool]] = []
 
     async def start(self) -> None:
         return None
@@ -38,22 +42,29 @@ class _FakeTelethonClient:
     async def disconnect(self) -> None:
         self.disconnected = True
 
-    async def __call__(self, request: object) -> None:
+    async def get_input_entity(self, target: object) -> object:
+        self.input_entity_calls.append(target)
+        return target
+
+    async def __call__(self, request: object) -> object:
+        self.requests.append(request)
         if self.call_behavior:
-            await self.call_behavior(request)
+            return await self.call_behavior(request)
+        return SimpleNamespace(offset=0)
 
     async def delete_dialog(self, target: object, *, revoke: bool = False) -> None:
+        self.delete_calls.append((target, revoke))
         if self.delete_behavior:
             await self.delete_behavior(target, revoke=revoke)
 
 
-def _sample_dialog() -> DialogInfo:
+def _sample_dialog(category: DialogCategory = DialogCategory.BOT, dialog_id: int = 5001) -> DialogInfo:
     return DialogInfo(
-        dialog_id=5001,
-        entity_id=5001,
-        title="Bot",
-        username="somebot",
-        category=DialogCategory.BOT,
+        dialog_id=dialog_id,
+        entity_id=abs(dialog_id),
+        title="Test Dialog",
+        username="someuser",
+        category=category,
         archived=False,
         pinned=False,
     )
@@ -95,13 +106,12 @@ async def test_telethon_adapter_block_and_delete_translate_timeout(
     async with TelethonAdapter(cfg, rpc_timeout=0.01) as adapter:
         adapter._client.call_behavior = hang_call  # type: ignore[union-attr]
         adapter._client.delete_behavior = hang_delete  # type: ignore[union-attr]
-        dlg = _sample_dialog()
 
         with pytest.raises(DialogActionError, match="timed out"):
-            await adapter.block_user(dlg)
+            await adapter.block_user(_sample_dialog(DialogCategory.BOT))
 
         with pytest.raises(DialogActionError, match="timed out"):
-            await adapter.delete_dialog(dlg)
+            await adapter.delete_dialog(_sample_dialog(DialogCategory.CHANNEL, -1001))
 
 
 @pytest.mark.asyncio
@@ -120,12 +130,83 @@ async def test_telethon_adapter_translates_flood_wait_error(
     async with TelethonAdapter(cfg) as adapter:
         adapter._client.call_behavior = flood_call  # type: ignore[union-attr]
         adapter._client.delete_behavior = flood_delete  # type: ignore[union-attr]
-        dlg = _sample_dialog()
 
         with pytest.raises(RateLimitError) as exc_block:
-            await adapter.block_user(dlg)
+            await adapter.block_user(_sample_dialog(DialogCategory.BOT))
         assert exc_block.value.seconds == 17
 
         with pytest.raises(RateLimitError) as exc_del:
-            await adapter.delete_dialog(dlg)
+            await adapter.delete_dialog(_sample_dialog(DialogCategory.CHANNEL, -1001))
         assert exc_del.value.seconds == 25
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "category,revoke",
+    [
+        (DialogCategory.BOT, False),
+        (DialogCategory.PRIVATE_USER, True),
+        (DialogCategory.DELETED_ACCOUNT, False),
+    ],
+)
+async def test_telethon_adapter_repeats_delete_history_until_offset_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    category: DialogCategory,
+    revoke: bool,
+) -> None:
+    monkeypatch.setattr("cleaner.telegram_adapter.TelegramClient", _FakeTelethonClient)
+    cfg = AppConfig(api_id=123, api_hash="abc")
+    offsets = iter([200, 100, 0])
+
+    async def chunked_history(_: object) -> SimpleNamespace:
+        return SimpleNamespace(offset=next(offsets))
+
+    async with TelethonAdapter(cfg, chunk_delay=0) as adapter:
+        adapter._client.call_behavior = chunked_history  # type: ignore[union-attr]
+        dlg = _sample_dialog(category, 9001)
+        await adapter.delete_dialog(dlg, revoke=revoke)
+
+        client = adapter._client
+        assert client is not None
+        assert client.input_entity_calls == [9001]
+        assert len(client.requests) == 3
+        for req in client.requests:
+            assert isinstance(req, functions.messages.DeleteHistoryRequest)
+            assert req.max_id == 0
+            assert req.just_clear is False
+            assert req.revoke is revoke
+        assert client.delete_calls == []
+
+
+@pytest.mark.asyncio
+async def test_telethon_adapter_caps_delete_history_at_max_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cleaner.telegram_adapter.TelegramClient", _FakeTelethonClient)
+    cfg = AppConfig(api_id=123, api_hash="abc")
+
+    async def always_more(_: object) -> SimpleNamespace:
+        return SimpleNamespace(offset=100)
+
+    async with TelethonAdapter(cfg, max_history_chunks=4, chunk_delay=0) as adapter:
+        adapter._client.call_behavior = always_more  # type: ignore[union-attr]
+        await adapter.delete_dialog(_sample_dialog(DialogCategory.BOT, 777), revoke=False)
+
+        assert len(adapter._client.requests) == 4  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", [DialogCategory.GROUP, DialogCategory.CHANNEL])
+async def test_telethon_adapter_uses_delete_dialog_for_groups_and_channels(
+    monkeypatch: pytest.MonkeyPatch,
+    category: DialogCategory,
+) -> None:
+    monkeypatch.setattr("cleaner.telegram_adapter.TelegramClient", _FakeTelethonClient)
+    cfg = AppConfig(api_id=123, api_hash="abc")
+
+    async with TelethonAdapter(cfg) as adapter:
+        dlg = _sample_dialog(category, -100999)
+        await adapter.delete_dialog(dlg, revoke=False)
+
+        assert adapter._client.delete_calls == [(-100999, False)]  # type: ignore[union-attr]
+        assert adapter._client.requests == []  # type: ignore[union-attr]
