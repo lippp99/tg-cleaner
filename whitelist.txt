@@ -3,5 +3,5 @@
 #
 # Format yang didukung:
 # - ID dialog atau ID entity (contoh: -1001234567890 atau 123456789)
-# - Username dengan @ (contoh: @airdropfinder)
+# - Username dengan @ (contoh: @username)
 # - Kata kunci judul chat (contoh: Keluarga atau Kantor)
